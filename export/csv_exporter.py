@@ -70,7 +70,8 @@ def _row(bundle: ExportBundle, msg: Message, sequence: int) -> Dict[str, Any]:
         "类型": msg.kind_label,
         "内容": msg.display_text,
         "语音转写": msg.voice_text or "",
-        "媒体文件": msg.media_out or msg.media_src or "",
+        "媒体文件": (" | ".join(msg.extra["voice_files"]) if "voice_files" in msg.extra
+                     else msg.media_out or msg.media_src or ""),
     }
 
 

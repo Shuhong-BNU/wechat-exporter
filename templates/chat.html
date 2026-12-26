@@ -277,6 +277,13 @@
               <div class="bubble voice" style="width:{{ [88 + ((m.voice_seconds or 1) * 4), 235] | min }}px"><span class="voice-row"><span class="voice-wave"><i></i><i></i><i></i></span><span class="voice-dur">{{ (m.voice_seconds ~ '″') if m.voice_seconds else '语音' }}</span></span></div>
               {% if m.is_audio %}<audio class="voice-audio" controls preload="none" src="{{ m.media_out }}"></audio>{% endif %}
               {% if m.voice_text %}<div class="voice-cap"><span class="tag">转文字</span>{{ m.voice_text }}</div>{% endif %}
+              {% if m.extra.voice_files %}
+                <div class="voice-cap">
+                  {% for path in m.extra.voice_files %}
+                    <a href="{{ path | urlencode }}" download>下载 {{ path.rsplit('.', 1)[-1] | upper }}</a>
+                  {% endfor %}
+                </div>
+              {% endif %}
             {% elif m.kind == "text" %}
               <div class="bubble">{{ m.display_text }}</div>
             {% elif m.kind == "quote" %}

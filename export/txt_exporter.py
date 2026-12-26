@@ -18,11 +18,12 @@ def _body(msg: Message) -> str:
     """The per-message body text after the timestamp/sender prefix."""
     text = msg.display_text or ""
     if msg.kind == "voice":
-        # Prefer the transcription; fall back to the [语音] label.
+        text = text or ("[" + msg.kind_label + "]")
         if msg.voice_text:
-            base = text or ("[" + msg.kind_label + "]")
-            return base + "  (语音转写: " + msg.voice_text + ")"
-        return text or ("[" + msg.kind_label + "]")
+            text += "  (语音转写: " + msg.voice_text + ")"
+        if msg.extra.get("voice_files"):
+            text += "  " + " | ".join(msg.extra["voice_files"])
+        return text
     if not text:
         # Media-only / non-text message with no rendered text: show the kind.
         return "[" + msg.kind_label + "]"

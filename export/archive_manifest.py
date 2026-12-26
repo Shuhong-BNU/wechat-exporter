@@ -191,6 +191,13 @@ def write_archive_manifest(
     out_dir = os.path.abspath(os.path.expanduser(out_dir))
     os.makedirs(out_dir, exist_ok=True)
     metadata = archive_metadata(bundle)
+    for record, msg in zip(metadata["message_records"], bundle.messages):
+        if "voice_files" in msg.extra:
+            record.update({
+                "sender_name": bundle.sender_name(msg),
+                "voice_files": msg.extra["voice_files"],
+                "voice_text": msg.voice_text or "",
+            })
     files = []
     for path in _artifact_files(artifact_paths):
         files.append({
