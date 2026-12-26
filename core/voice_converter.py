@@ -157,9 +157,14 @@ class VoiceConverter:
                     "未安装 faster-whisper，语音转文字无法使用。"
                     "请运行: pip install faster-whisper"
                 ) from exc
-            self._model = WhisperModel(
-                self.model_name, device="cpu", compute_type="int8"
-            )
+            try:
+                self._model = WhisperModel(
+                    self.model_name, device="cpu", compute_type="int8", local_files_only=True
+                )
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise _MissingDependency(
+                    "离线语音模型无法加载，请按 README 检查 base 模型。"
+                ) from exc
         elif self.engine == "openai":
             try:
                 import whisper  # type: ignore
