@@ -170,28 +170,13 @@ class MediaResolver:
         return silk_to_wav(silk)
 
     # ------------------------------------------------------------------ #
-    # images  (V2 .dat decode; needs the memory-extracted image key)
-    # ------------------------------------------------------------------ #
+    # Images use only values already present in the local cache.
     def prepare_images(self, image_messages, chat_username: str) -> int:
-        """Load/derive the image key+xor and build the message->.dat map.
-
-        The macOS V2 key is DERIVED offline from uin+wxid (no memory scan / sudo);
-        we fall back to a cached key if present. Returns the number of image
-        messages mapped to a file (0 if no key available)."""
-        from . import image_dat, key_extractor
-        # Derive the key for THIS account (correct when several WeChat accounts
-        # coexist — each has its own uin/wxid → its own image key). Only fall
-        # back to a cached key if derivation fails. Do NOT write a global cache
-        # (it would be wrong for a different account).
-        k, xb = image_dat.derive_image_key(self.layout)
-        if not k:
-            k = key_extractor.load_image_key()
-            if xb is None:
-                xb = key_extractor.load_image_xor()
+        from . import image_dat, key_cache
+        k = key_cache.load_image_key()
+        xb = key_cache.load_image_xor()
         self._image_key = k
         self._image_xor = xb
-        if self._image_xor is None:
-            self._image_xor = image_dat.recover_xor_byte(self.layout, chat_username)
         if not self._image_key:
             self._image_map = {}
             return 0

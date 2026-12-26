@@ -35,3 +35,30 @@ WeChat-Readable.app/
 # 原始未打码截图（含真实 wxid），仅本地保留，勿提交
 1.png
 2.png
+
+# Local-only runtime, caches, exports and installers
+.env*
+.local-data/
+models/
+.wechat_exporter/
+decrypted/
+voice_cache/
+语音文件/
+*.app/
+*.zip
+*.dmg
+*.log
+*.sqlite*
+*.silk
+*.wav
+*.mp3
+*.aiff
+*.m4a
+*.mp4
+*.bin
+*.onnx
+*.jsonl
+*.csv
+*.pdf
+*.html
+!templates/chat.html

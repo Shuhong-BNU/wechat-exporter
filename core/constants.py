@@ -28,27 +28,7 @@ from typing import Dict
 BUNDLE_ID = "com.tencent.xinWeChat"
 
 
-def real_home() -> str:
-    """The invoking user's home directory, resilient to ``sudo``.
-
-    Key extraction needs root (``sudo``), but under sudo ``$HOME`` /
-    ``expanduser('~')`` point at ``/var/root`` — while the WeChat data AND our
-    own cache live in the *real* user's home. We honor ``SUDO_USER`` so every
-    path resolves to the same place whether or not the tool runs as root; this
-    is the difference between finding your account and silently finding nothing.
-    """
-    sudo_user = os.environ.get("SUDO_USER")
-    try:
-        if sudo_user and hasattr(os, "geteuid") and os.geteuid() == 0:
-            import pwd
-            return pwd.getpwnam(sudo_user).pw_dir
-    except (KeyError, ImportError, OSError):
-        pass
-    return os.path.expanduser("~")
-
-
-#: Resolved once at import (env is already set by the time we run).
-HOME = real_home()
+HOME = os.path.expanduser("~")
 
 #: Sandbox container root.
 CONTAINER = os.path.join(HOME, "Library", "Containers", BUNDLE_ID, "Data")
@@ -66,8 +46,8 @@ V4_ROOT = os.path.join(CONTAINER, "Documents", "xwechat_files")
 # --------------------------------------------------------------------------- #
 APP_DIR = os.path.join(HOME, ".wechat_exporter")
 KEY_CACHE = os.path.join(APP_DIR, "keys.json")          # map: salt/db -> key
-DECRYPTED_DIR = os.path.join(APP_DIR, "decrypted")      # plaintext DB copies
-VOICE_CACHE_DIR = os.path.join(APP_DIR, "voice_cache")  # transcription cache
+DECRYPTED_DIR = os.path.join(APP_DIR, "voice-edition", "decrypted")      # plaintext DB copies
+VOICE_CACHE_DIR = os.path.join(APP_DIR, "voice-edition", "voice_cache")  # transcription cache
 
 
 # --------------------------------------------------------------------------- #
@@ -98,16 +78,6 @@ SQLCIPHER_PRAGMAS: Dict[str, Dict[str, object]] = {
 SALT_LEN = 16
 #: Raw 256-bit page key.
 KEY_LEN = 32
-
-
-# --------------------------------------------------------------------------- #
-# In-memory key signature (used by the memory-scan key extractor).
-# WCDB caches the key as the ASCII SQLite blob literal  x'<64hex><32hex>'  =
-# 2 + 96 + 1 = 99 bytes.  The 64 hex chars are the 32-byte key, the trailing 32
-# hex chars are the per-file 16-byte salt.
-# --------------------------------------------------------------------------- #
-KEY_LITERAL_RE = rb"x'[0-9a-fA-F]{96}'"        # full key+salt literal
-KEY_RAW_HEX_RE = rb"[0-9a-fA-F]{64}"           # bare key (fallback heuristic)
 
 
 # --------------------------------------------------------------------------- #
@@ -239,10 +209,6 @@ SCHEMA = {
 
 #: WCDB content-type flag value meaning "zstd compressed" (v4 message_content).
 WCDB_CT_ZSTD = 4
-
-#: ``WeChat must be running`` while the key is extracted (key lives in process
-#: memory only). Used for user-facing messages.
-WECHAT_PROCESS_NAMES = ("WeChat", "微信", "Weixin")
 
 
 def group_marker(username: str) -> bool:

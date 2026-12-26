@@ -1,22 +1,11 @@
 #!/usr/bin/env python3
-"""app.py — 微信聊天记录导出工具 · 本地图形界面.
-
-在独立应用窗口中挑选联系人、设定范围/格式并导出，无需使用终端。
-
-* 本地专用 (local-only): 数据服务仅监听 127.0.0.1，绝不对外暴露。
-* 只读 (read-only): 复用 main.py 的既有流水线，只读取并复制微信数据，
-  从不写入或修改微信本身的任何文件。语音转写完全离线。
-* 图片密钥在本机离线推导，无需 sudo。
-
-运行:  python app.py   ->  原生窗口 (缺少 pywebview 时回退到本机浏览器)
-
-这是一个导出你自己账号本地聊天记录的个人工具。
-"""
+"""Local macOS chat archive and voice exporter."""
 from __future__ import annotations
 
 import hashlib
 import importlib.util
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -28,27 +17,16 @@ import webbrowser
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 
-try:
-    from flask import (Flask, abort, jsonify, request, send_file,
-                       send_from_directory)
-except ImportError:  # pragma: no cover
-    raise SystemExit(
-        "缺少依赖 flask。请先安装:  pip install flask\n"
-        "(本工具的图形界面基于 Flask；命令行版 main.py 不需要它。)"
-    )
+from flask import Flask, abort, jsonify, request, send_file, send_from_directory
+from werkzeug.serving import make_server
 
-try:
-    from werkzeug.serving import make_server
-except ImportError:  # pragma: no cover
-    raise SystemExit("缺少依赖 werkzeug；它通常会随 Flask 一起安装。")
-
-# Reuse the existing pipeline — do NOT reimplement crypto / parsing here.
-from core import (constants, db_decryptor, db_reader, key_extractor,  # noqa: E402
-                  locator, message_parser)
-from core import macos_key_setup  # noqa: E402
+from core import constants, db_decryptor, db_reader, key_cache, locator, message_parser
 from core.media import MediaResolver, silk_to_wav  # noqa: E402
 from core.models import Contact, ExportBundle, Layout, Message  # noqa: E402
-from export import csv_exporter, html_exporter, txt_exporter  # noqa: E402
+from export import pipeline
+
+os.environ["HF_HUB_OFFLINE"] = "1"
+os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
 
 
 # --------------------------------------------------------------------------- #
@@ -67,16 +45,7 @@ _MEDIA_LOCK = threading.RLock()
 _EXPORT_FILES: Dict[str, str] = {}
 _EXPORT_LOCK = threading.RLock()
 
-# First-run key setup runs in a background thread because copying/signing WeChat
-# and waiting for its database open can take a few minutes.
-_KEY_SETUP_LOCK = threading.RLock()
-_KEY_SETUP_STATE = {
-    "state": "ready" if key_extractor.load_cached_keys() else "missing",
-    "message": "数据库密钥已就绪。" if key_extractor.load_cached_keys()
-               else "首次使用需要完成本机密钥设置。",
-}
-
-# Default output directory (sudo-safe expansion via constants.HOME).
+# Default output directory.
 DEFAULT_OUT_DIR = os.path.join(constants.HOME, "Desktop")
 VOICE_TRANSCRIPTION_AVAILABLE = all(
     importlib.util.find_spec(name) is not None
@@ -136,6 +105,16 @@ def _demo_messages() -> List[Dict]:
     return rows
 
 app = Flask(__name__)
+app.config["TRUSTED_HOSTS"] = ["127.0.0.1", "localhost"]
+
+
+@app.before_request
+def check_origin():
+    if request.method == "POST" and not request.is_json:
+        abort(415)
+    origin = request.headers.get("Origin")
+    if origin and origin != request.host_url.rstrip("/"):
+        abort(403)
 
 
 # --------------------------------------------------------------------------- #
@@ -160,11 +139,7 @@ class Session:
         self._lock = threading.RLock()
 
     def decrypted_ok(self) -> bool:
-        """True if our decrypted DB copies still exist on disk.
-
-        The shared ~/.wechat_exporter/decrypted dir can be wiped by a CLI run's
-        cleanup; if so this session is stale and must be rebuilt.
-        """
+        """Rebuild stale sessions if local copies have been removed."""
         try:
             return bool(self.decrypted) and all(
                 os.path.exists(p) for p in self.decrypted.values())
@@ -182,11 +157,9 @@ class Session:
 
 
 def _get_session(account_id: str) -> Session:
-    """Return (opening if needed) the cached Session for an account id.
-
-    Mirrors main.py: select_account -> get_keys(use_cache=True) ->
-    decrypt_layout -> read_contacts + build_table_index.
-    """
+    """Open the selected account only with previously cached credentials."""
+    if not account_id:
+        raise ValueError("请先选择账号。")
     with _SESSIONS_LOCK:
         sess = _SESSIONS.get(account_id)
         if sess is not None and sess.decrypted_ok():
@@ -197,9 +170,10 @@ def _get_session(account_id: str) -> Session:
                 sess.media.close()
             except Exception:
                 pass
+        keys = key_cache.load_cached_keys()
+        if not keys:
+            raise key_cache.MissingCacheError("没有可用的本机密钥缓存。")
         layout = locator.select_account(account_id or None)
-        keys = key_extractor.get_keys(method="auto", manual=None,
-                                      use_cache=True, save=True)
         decrypted = db_decryptor.decrypt_layout(layout, keys)
         sess = Session(layout, keys, decrypted)
         _SESSIONS[layout.account_id] = sess
@@ -257,33 +231,6 @@ def _account_info(layout: Layout) -> Dict:
     }
 
 
-def _set_key_setup_state(state: str, message: str) -> None:
-    with _KEY_SETUP_LOCK:
-        _KEY_SETUP_STATE["state"] = state
-        _KEY_SETUP_STATE["message"] = message
-
-
-def _run_key_setup() -> None:
-    try:
-        macos_key_setup.setup(lambda message: _set_key_setup_state("running", message))
-        # Cached sessions may have been opened with stale decrypted copies.
-        with _SESSIONS_LOCK:
-            for sess in set(_SESSIONS.values()):
-                try:
-                    sess.media.close()
-                except Exception:
-                    pass
-            _SESSIONS.clear()
-        db_decryptor.cleanup_decrypted()
-        _set_key_setup_state("ready", "设置成功。联系人、群聊和消息现在可以读取。")
-    except Exception as exc:
-        traceback.print_exc()
-        _set_key_setup_state("error", str(exc))
-
-
-# --------------------------------------------------------------------------- #
-# Building the list of message dicts for the preview + serving media.
-# --------------------------------------------------------------------------- #
 def _resolve_one_avatar(sess: Session, bundle: ExportBundle,
                         username: str, cache: Dict[str, Optional[str]]) -> Optional[str]:
     """Resolve a single avatar to a served-media token (or None). Cached per call."""
@@ -396,7 +343,7 @@ def _build_preview_rows(sess: Session, bundle: ExportBundle,
 
 def _load_messages(sess: Session, contact: Contact,
                    start_ts: Optional[int], end_ts: Optional[int]) -> Tuple[ExportBundle, List[Message]]:
-    """Read + parse messages for a contact and build an ExportBundle (mirror main.py)."""
+    """Read + parse messages for a contact and build an ExportBundle."""
     hit = sess.find_table(contact)
     if not hit:
         raise RuntimeError("未找到该联系人的聊天记录表。")
@@ -448,7 +395,7 @@ def api_accounts():
     except Exception as e:  # pragma: no cover
         return _err("扫描账号失败: %s" % e, 500)
     if not accounts:
-        return _err("未发现任何微信账号。请确认已登录微信，并给终端/本程序开启『完全磁盘访问权限』。", 404)
+        return _err("未发现可访问的本地账号。", 404)
     return jsonify({"ok": True, "accounts": [_account_info(a) for a in accounts]})
 
 
@@ -457,11 +404,10 @@ def api_key_status():
     if DEMO_MODE:
         return jsonify({"ok": True, "has_keys": True, "state": "ready",
                         "message": "演示模式使用完全虚构的数据。"})
-    with _KEY_SETUP_LOCK:
-        state = dict(_KEY_SETUP_STATE)
-    state["ok"] = True
-    state["has_keys"] = bool(key_extractor.load_cached_keys())
-    return jsonify(state)
+    has_keys = bool(key_cache.load_cached_keys())
+    return jsonify({"ok": True, "has_keys": has_keys,
+                    "state": "ready" if has_keys else "error",
+                    "message": "请选择有权访问的账号。" if has_keys else "当前版本仅使用已有缓存。可用演示模式查看界面。"})
 
 
 @app.route("/api/features")
@@ -471,21 +417,6 @@ def api_features():
         "voice_transcription": VOICE_TRANSCRIPTION_AVAILABLE,
         "demo_mode": DEMO_MODE,
     })
-
-
-@app.route("/api/key-setup", methods=["POST"])
-def api_key_setup():
-    if DEMO_MODE:
-        return _err("演示模式不会访问微信进程或本机数据库。")
-    if request.content_type != "application/json":
-        return _err("请求格式无效。", 415)
-    with _KEY_SETUP_LOCK:
-        if _KEY_SETUP_STATE["state"] == "running":
-            return jsonify({"ok": True, **_KEY_SETUP_STATE})
-        _KEY_SETUP_STATE["state"] = "running"
-        _KEY_SETUP_STATE["message"] = "正在准备首次设置…"
-    threading.Thread(target=_run_key_setup, daemon=True).start()
-    return jsonify({"ok": True, "state": "running", "message": "正在准备首次设置…"})
 
 
 @app.route("/api/contacts")
@@ -507,7 +438,7 @@ def api_contacts():
                         "truncated": False, "total": len(rows)})
     try:
         sess = _get_session(account_id)
-    except key_extractor.KeyExtractionError as e:
+    except key_cache.MissingCacheError as e:
         return _err("获取密钥失败:\n" + str(e), 500)
     except (FileNotFoundError, ValueError) as e:
         return _err(str(e), 404)
@@ -585,7 +516,7 @@ def api_preview():
         end_ts = _parse_date(end, end=True)
     except ValueError:
         return _err("日期格式无效，请使用 YYYY-MM-DD（例如 2024-01-01）。")
-    except (FileNotFoundError, key_extractor.KeyExtractionError) as e:
+    except (FileNotFoundError, key_cache.MissingCacheError) as e:
         return _err(str(e), 500)
 
     try:
@@ -620,7 +551,7 @@ def api_export():
     username = (data.get("username") or "").strip()
     start = (data.get("start") or "").strip()
     end = (data.get("end") or "").strip()
-    formats = data.get("formats") or []
+    formats = [fmt.lower() for fmt in data.get("formats") or []]
     excluded = set(int(x) for x in (data.get("excluded") or []) if str(x).strip())
     voice_flag = bool(data.get("voice"))
     density = (data.get("density") or "normal").strip()
@@ -642,10 +573,9 @@ def api_export():
         end_ts = _parse_date(end, end=True)
     except ValueError:
         return _err("日期格式无效，请使用 YYYY-MM-DD（例如 2024-01-01）。")
-    except (FileNotFoundError, key_extractor.KeyExtractionError) as e:
+    except (FileNotFoundError, key_cache.MissingCacheError) as e:
         return _err(str(e), 500)
 
-    import main as cli  # reuse the verified CLI pipeline (identical media + export)
     targets: List[str] = []
     errors: List[str] = []
     media_obj = media_tmp = None
@@ -660,25 +590,27 @@ def api_export():
                 return _err("筛选后没有可导出的消息。")
             bundle.start_date = start or None
             bundle.end_date = end or None
-
-            # Resolve REAL media exactly like the CLI (avatars/images/video/voice
+            # Resolve media for the requested formats (avatars/images/video/voice
             # into a fresh temp dir, setting msg.media_src / bundle.avatars).
             try:
                 if sess.layout.is_v4:
-                    media_obj, media_tmp = cli._resolve_media(bundle, sess.layout, sess.keys)
+                    media_obj, media_tmp = pipeline._resolve_media(bundle, sess.layout, sess.keys)
             except Exception:
                 traceback.print_exc()
             if voice_flag:
-                _transcribe(bundle)
+                try:
+                    _transcribe(bundle)
+                except Exception as exc:
+                    errors.append(f"语音转写失败。{exc}")
 
             # Export each requested format via the proven stage_export.
             fmt_map = {"html": "html", "txt": "txt", "csv": "csv",
                        "pdf": "pdf", "png": "a4", "a4": "a4"}
-            for f in [x.lower() for x in formats]:
+            for f in formats:
                 try:
                     # HTML is exported SELF-CONTAINED (media inlined) so the single
                     # downloaded file works without a sibling assets folder.
-                    targets += cli.stage_export(
+                    targets += pipeline.stage_export(
                         bundle, fmt_map.get(f, f), out_dir,
                         a4_density=density, embed_media=True,
                         write_manifest=False,
@@ -704,7 +636,6 @@ def api_export():
             except Exception:
                 pass
         if media_tmp:
-            import shutil
             shutil.rmtree(media_tmp, ignore_errors=True)
 
     files = []
@@ -715,7 +646,6 @@ def api_export():
             "path": path,
             "url": "/download/" + token,
         })
-    _chown_back([constants.APP_DIR] + targets)
     return jsonify({"ok": True, "files": files, "errors": errors,
                     "out_dir": out_dir, "count": len(bundle.messages)})
 
@@ -723,59 +653,9 @@ def api_export():
 # --------------------------------------------------------------------------- #
 # Export plumbing
 # --------------------------------------------------------------------------- #
-def _resolve_media_for_export(sess: Session, bundle: ExportBundle,
-                              voice_flag: bool) -> None:
-    """Resolve avatars + images (+ voice SILK/WAV) into media_src on each message."""
-    avatar_cache: Dict[str, Optional[str]] = {}
-    for uname in {bundle.sender_key(m) for m in bundle.messages}:
-        if uname:
-            _resolve_one_avatar(sess, bundle, uname, avatar_cache)
-
-    image_msgs = [m for m in bundle.messages if m.kind in ("image", "sticker")]
-    if image_msgs:
-        try:
-            sess.media.prepare_images(image_msgs, bundle.contact.username)
-        except Exception:
-            pass
-        for m in image_msgs:
-            try:
-                res = sess.media.image(m)
-            except Exception:
-                res = None
-            if res:
-                data, ext = res
-                p = os.path.join(sess.media_tmp, "img_%d.%s" % (m.local_id, ext or "jpg"))
-                try:
-                    with open(p, "wb") as fh:
-                        fh.write(data)
-                    m.media_src = p
-                except OSError:
-                    pass
-
-    for m in bundle.messages:
-        if not m.needs_voice:
-            continue
-        try:
-            silk = sess.media.voice_silk(m, bundle.contact.username)
-        except Exception:
-            silk = None
-        if not silk:
-            continue
-        m.extra["voice_blob"] = silk
-        wav = silk_to_wav(silk)
-        if wav:
-            p = os.path.join(sess.media_tmp, "voice_%d.wav" % m.local_id)
-            try:
-                with open(p, "wb") as fh:
-                    fh.write(wav)
-                m.media_src = p
-            except OSError:
-                pass
-
-
 def _transcribe(bundle: ExportBundle) -> None:
     voice_msgs = [m for m in bundle.messages if m.needs_voice]
-    if not voice_msgs:
+    if not any(msg.extra.get("voice_blob") for msg in voice_msgs):
         return
     try:
         from core import voice_converter
@@ -788,136 +668,6 @@ def _transcribe(bundle: ExportBundle) -> None:
         conv.close()
 
 
-def _run_exporters(bundle: ExportBundle, formats: List[str], out_dir: str,
-                   density: str) -> Tuple[List[str], List[str]]:
-    """Invoke the requested exporters. Returns (written_paths, error_messages)."""
-    if out_dir.startswith("~"):
-        out_dir = constants.HOME + out_dir[1:]
-    out_dir = os.path.expanduser(out_dir)
-    os.makedirs(out_dir, exist_ok=True)
-
-    rng = ""
-    if bundle.start_date or bundle.end_date:
-        rng = "_%s-%s" % (bundle.start_date or "", bundle.end_date or "今天")
-    base = "微信导出_%s%s" % (_safe_name(bundle.contact.display_name), rng)
-
-    targets: List[str] = []
-    errors: List[str] = []
-    fmts = [f.lower() for f in formats]
-
-    if "html" in fmts:
-        try:
-            targets.append(html_exporter.export_html(
-                bundle, os.path.join(out_dir, base + ".html")))
-        except Exception as e:
-            errors.append("HTML 导出失败: %s" % e)
-    if "txt" in fmts:
-        try:
-            targets.append(txt_exporter.export_txt(
-                bundle, os.path.join(out_dir, base + ".txt")))
-        except Exception as e:
-            errors.append("TXT 导出失败: %s" % e)
-    if "csv" in fmts:
-        try:
-            targets.append(csv_exporter.export_csv(
-                bundle, os.path.join(out_dir, base + ".csv")))
-        except Exception as e:
-            errors.append("CSV 导出失败: %s" % e)
-
-    # PDF / A4 PNG are provided by the parallel image_exporter — import lazily so
-    # the app still runs if that module is absent.
-    if "pdf" in fmts or "png" in fmts:
-        try:
-            from export import image_exporter  # type: ignore
-        except ImportError:
-            errors.append("PDF / A4图片 模块 (export/image_exporter.py) 暂不可用，已跳过。")
-            image_exporter = None  # type: ignore
-        if image_exporter is not None:
-            if "pdf" in fmts:
-                try:
-                    res = image_exporter.export_pdf(
-                        bundle, os.path.join(out_dir, base + ".pdf"), density=density)
-                    targets.extend(_as_list(res))
-                except TypeError:
-                    # Older signature without density kwarg.
-                    try:
-                        res = image_exporter.export_pdf(
-                            bundle, os.path.join(out_dir, base + ".pdf"))
-                        targets.extend(_as_list(res))
-                    except Exception as e:
-                        errors.append("PDF 导出失败: %s" % e)
-                except Exception as e:
-                    errors.append("PDF 导出失败: %s" % e)
-            if "png" in fmts:
-                try:
-                    res = image_exporter.export_a4_images(
-                        bundle, os.path.join(out_dir, base + "_A4"), density=density)
-                    targets.extend(_as_list(res))
-                except TypeError:
-                    try:
-                        res = image_exporter.export_a4_images(
-                            bundle, os.path.join(out_dir, base + "_A4"))
-                        targets.extend(_as_list(res))
-                    except Exception as e:
-                        errors.append("A4图片 导出失败: %s" % e)
-                except Exception as e:
-                    errors.append("A4图片 导出失败: %s" % e)
-    return targets, errors
-
-
-def _as_list(res) -> List[str]:
-    if res is None:
-        return []
-    if isinstance(res, str):
-        return [res]
-    try:
-        return [str(x) for x in res]
-    except TypeError:
-        return [str(res)]
-
-
-def _chown_back(paths) -> None:
-    """If running under sudo, hand created files back to the real user."""
-    if os.name != "posix" or not hasattr(os, "geteuid") or os.geteuid() != 0:
-        return
-    sudo_user = os.environ.get("SUDO_USER")
-    if not sudo_user:
-        return
-    try:
-        import pwd
-        pw = pwd.getpwnam(sudo_user)
-    except (KeyError, ImportError):
-        return
-    uid, gid = pw.pw_uid, pw.pw_gid
-
-    def ch(p):
-        try:
-            os.chown(p, uid, gid)
-        except OSError:
-            pass
-
-    for p in paths:
-        if not p:
-            continue
-        if os.path.isdir(p):
-            for b, dirs, files in os.walk(p):
-                ch(b)
-                for n in dirs + files:
-                    ch(os.path.join(b, n))
-        elif os.path.exists(p):
-            ch(p)
-        # HTML exports also write a sibling <base>_assets/ folder.
-        assets = os.path.splitext(p)[0] + "_assets"
-        if os.path.isdir(assets):
-            ch(assets)
-            for b, dirs, files in os.walk(assets):
-                for n in dirs + files:
-                    ch(os.path.join(b, n))
-
-
-# --------------------------------------------------------------------------- #
-# Media + download serving
-# --------------------------------------------------------------------------- #
 @app.route("/media/<token>")
 def media(token: str):
     with _MEDIA_LOCK:
@@ -1102,7 +852,6 @@ PAGE = r"""<!DOCTYPE html>
   .setup.error { border-color:rgba(200,63,73,.24); background:rgba(255,238,239,.58); }
   .setup-copy { flex:1; min-width:0; color:#626c74; font-size:10px; line-height:1.4; }
   .setup-copy b { display:block; color:#30383e; font-size:11px; }
-  .setup button { flex:0 0 auto; min-height:29px; padding:0 9px; font-size:10px; }
   @media (max-width:1050px) {
     .wrap { grid-template-columns:320px minmax(0,1fr); }
     header small { display:none; }
@@ -1111,14 +860,13 @@ PAGE = r"""<!DOCTYPE html>
 </style>
 </head>
 <body>
-<header><span id="appTitle">微信聊天记录导出 <small>本地运行 · 全程只读 · 仅用于导出你自己的聊天记录</small></span>
+<header><span id="appTitle">微信聊天导出（语音版） <small>本地运行 · 原始库只读 · 仅用于导出你自己的聊天记录</small></span>
   <button id="quitBtn" type="button" title="停止本地服务并退出应用">退出工具</button>
 </header>
 <div class="wrap">
   <div class="panel col-left">
     <div id="keySetup" class="setup">
       <div class="setup-copy"><b>正在检查数据库密钥…</b><span>请稍候</span></div>
-      <button id="keySetupBtn" type="button" disabled>首次设置</button>
     </div>
     <h3>1 · 账号</h3>
     <div id="accounts" class="muted">正在检测账号…</div>
@@ -1176,7 +924,6 @@ let CONTACT_NAME = "";
 let MESSAGES = [];        // loaded preview rows
 let CONTACT_KIND = "all";
 const EXCLUDED = new Set();
-let KEY_POLL = null;
 
 function $(id){ return document.getElementById(id); }
 function esc(s){ const d=document.createElement('div'); d.textContent=s==null?"":s; return d.innerHTML; }
@@ -1195,22 +942,16 @@ async function postJSON(url, body){
   return j;
 }
 
-function renderKeyStatus(j){
-  const box=$("keySetup"), copy=box.querySelector(".setup-copy"), btn=$("keySetupBtn");
-  box.className="setup"+(j.state==="ready"?" ready":j.state==="error"?" error":"");
-  const title=j.state==="ready"?"数据库已就绪":j.state==="running"?"正在设置数据库密钥":
-              j.state==="error"?"设置没有完成":"需要首次设置";
-  copy.innerHTML="<b>"+esc(title)+"</b><span>"+esc(j.message||"")+"</span>";
-  btn.disabled=j.state==="running";
-  btn.textContent=j.state==="ready"?"更新密钥":j.state==="error"?"重试":"首次设置";
-  if(j.state==="running" && !KEY_POLL){ KEY_POLL=setInterval(loadKeyStatus, 1200); }
-  if(j.state!=="running" && KEY_POLL){ clearInterval(KEY_POLL); KEY_POLL=null; }
-  if(j.state==="ready" && ACCOUNT && !CONTACT){ loadContacts($("q").value||""); }
-}
-
 async function loadKeyStatus(){
-  try{ renderKeyStatus(await getJSON("/api/key-status")); }
-  catch(e){ renderKeyStatus({state:"error",message:e.message}); }
+  const box=$("keySetup");
+  try{
+    const j=await getJSON("/api/key-status");
+    box.className="setup "+j.state;
+    box.querySelector("b").textContent=j.has_keys?"本地模式":"未找到密钥缓存";
+    box.querySelector("span").textContent=j.message;
+    if(j.has_keys) await loadAccounts();
+    else $("accounts").textContent="当前无法加载聊天。";
+  }catch(e){ box.textContent=e.message; }
 }
 
 async function loadFeatures(){
@@ -1220,8 +961,6 @@ async function loadFeatures(){
       const badge=document.createElement("span"); badge.textContent="演示数据";
       badge.style.cssText="font-size:10px;color:#087b43;background:rgba(10,159,85,.10);padding:2px 6px;margin-left:8px;border-radius:5px";
       $("appTitle").appendChild(badge);
-      $("keySetupBtn").disabled=true;
-      $("keySetupBtn").title="演示模式不会访问微信进程或本机数据库。";
     }
     if(!j.voice_transcription){
       voice.disabled=true;
@@ -1230,13 +969,6 @@ async function loadFeatures(){
     }
   }catch(_e){}
 }
-
-$("keySetupBtn").onclick=async()=>{
-  const ok=confirm("首次设置会退出当前微信，并自动打开一个位于用户目录的临时签名副本。原始 /Applications/WeChat.app 不会被修改。继续吗？");
-  if(!ok) return;
-  try{ renderKeyStatus(await postJSON("/api/key-setup", {})); }
-  catch(e){ renderKeyStatus({state:"error",message:e.message}); }
-};
 
 $("quitBtn").onclick=async()=>{
   if(!confirm("确定退出微信聊天记录导出工具吗？")) return;
@@ -1255,7 +987,7 @@ async function loadAccounts(){
       div.style.cursor="pointer";
       div.onclick=()=>selectAccount(a.account_id, box, div);
       box.appendChild(div);
-      if(i===0) selectAccount(a.account_id, box, div);
+      if(i===0 && a.version==="v4-demo") selectAccount(a.account_id, box, div);
     });
   }catch(e){ $("accounts").innerHTML='<span class="err">'+esc(e.message)+'</span>'; }
 }
@@ -1268,6 +1000,7 @@ function selectAccount(id, box, el){
 }
 
 async function loadContacts(q){
+  if(!ACCOUNT) return;
   const box=$("contacts");
   CONTACT=null; CONTACT_NAME=""; $("loadBtn").disabled=true; $("exportBtn").disabled=true;
   box.innerHTML='<div class="muted" style="padding:10px">加载中（首次会解密数据库，请稍候）…</div>';
@@ -1294,12 +1027,7 @@ async function loadContacts(q){
     $("contactHint").textContent = j.truncated ? ("仅显示前 "+j.contacts.length+" / "+j.total+" 条，输入更精确的关键词缩小范围。") : "";
   }catch(e){
     const msg = e.message || "";
-    if(msg.includes("获取密钥失败")){
-      box.innerHTML='<div class="err" style="padding:10px">数据库密钥尚未就绪。请点击页面顶部的“首次设置”，完成后这里会自动刷新好友和群聊。</div>';
-      $("contactHint").textContent = "设置只处理本机数据，不会上传聊天内容。";
-    }else{
-      box.innerHTML='<div class="err" style="padding:10px">'+esc(msg)+'</div>';
-    }
+    box.textContent=msg;
   }
 }
 
@@ -1380,17 +1108,18 @@ $("exportBtn").onclick = async ()=>{
       formats:formats, excluded:[...EXCLUDED], voice:$("voice").checked, density:$("density").value
     });
     const f=$("files"); f.innerHTML="";
-    const head=document.createElement("div"); head.textContent="已导出 "+j.count+" 条到: "+j.out_dir; f.appendChild(head);
+    const head=document.createElement("div");
+    head.textContent="已导出 "+j.count+" 条到 "+j.out_dir;
+    f.appendChild(head);
     j.files.forEach(file=>{ const a=document.createElement("a"); a.href=file.url; a.textContent="⬇ "+file.name; a.setAttribute("download",""); f.appendChild(a); });
     if(j.errors&&j.errors.length){ const e=document.createElement("div"); e.className="err"; e.textContent=j.errors.join("\n"); f.appendChild(e); }
-    setStatus("导出完成。");
+    setStatus(j.errors.length ? "导出完成，请查看提示。" : "导出完成。", j.errors.length>0);
   }catch(e){ setStatus(e.message, true); }
   $("exportBtn").disabled=false;
 };
 
 loadKeyStatus();
 loadFeatures();
-loadAccounts();
 </script>
 </body>
 </html>
@@ -1436,7 +1165,7 @@ def _run_native_window(url: str) -> bool:
     try:
         import webview
         window = webview.create_window(
-            "微信聊天记录导出",
+            "微信聊天导出（语音版）",
             url=url,
             width=1280,
             height=820,
@@ -1449,7 +1178,8 @@ def _run_native_window(url: str) -> bool:
         )
         if window is None:
             return False
-        webview.start(gui="cocoa", debug=False, private_mode=True)
+        webview.start(gui="cocoa", debug=False, private_mode=True,
+                      icon=os.environ.get("WECHAT_EXPORTER_APP_ICON"))
         return True
     except Exception:
         traceback.print_exc()
@@ -1457,12 +1187,12 @@ def _run_native_window(url: str) -> bool:
 
 
 def main() -> None:
+    os.umask(0o077)
     port = _pick_port(8765)
     url = "http://127.0.0.1:%d" % port
     print("=" * 60)
     print(" 微信聊天记录导出 · 独立应用窗口")
-    print(" 内部服务:  " + url)
-    print(" 全程只读 · 仅监听本机 · 仅用于导出你自己的聊天记录")
+    print(" 原始库只读 · 仅监听本机 · 仅用于导出你自己的聊天记录")
     print(" 按 Ctrl+C 退出")
     print("=" * 60)
 

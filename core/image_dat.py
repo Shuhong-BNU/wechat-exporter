@@ -1,17 +1,6 @@
 """Decode WeChat 4.x encrypted image ``.dat`` files and map them to messages.
 
-Format (confirmed on real v4.1 data):
-
-* signature ``07 08 56 31 08 07`` = **V1**, ``07 08 56 32 08 07`` = **V2**, anything
-  else = legacy single-byte-XOR (pre-4.0).
-* 15-byte header: sig(6) + ``aes_size`` u32-LE @6 + ``xor_size`` u32-LE @10 + 1
-  flag byte @14. Payload at offset 15 = ``[AES-128-ECB region][raw region][XOR
-  region]``. The AES region covers the first ``aligned(aes_size)`` bytes
-  (PKCS7-padded, so an exact multiple of 16 gets a full extra block); the last
-  ``xor_size`` bytes are single-byte XOR'd.
-* **V1 key** is fixed: ``md5("0")[:16] = "cfcd208495d565ef"``. **V2 key** is a
-  16-char per-account key recovered from WeChat's process memory (see
-  :func:`core.key_extractor.get_image_key`); the XOR byte is ``uin & 0xFF``.
+V2 media requires an existing local cache.
 
 Mapping: WeChat does NOT store the message->file link in its DBs, so image
 messages are matched to ``.dat`` files heuristically by month folder + nearest
@@ -24,7 +13,6 @@ import datetime
 import glob
 import hashlib
 import os
-import re
 import struct
 from typing import Dict, List, Optional, Tuple
 
@@ -170,50 +158,6 @@ def map_images(layout, image_messages: List, chat_username: str
 
 
 # --------------------------------------------------------------------------- #
-# image key derivation (macOS, fully offline — no memory scan / sudo)
-# --------------------------------------------------------------------------- #
-def find_uin(layout) -> Optional[int]:
-    """Find the Tencent ``uin`` from the kvcomm cache filename ``key_<uin>_*``.
-
-    Validated against the account-folder suffix (``<wxid>_<4hex>`` where the 4
-    hex == ``md5(str(uin))[:4]``) when present.
-    """
-    docs = os.path.dirname(layout.account_dir)              # .../xwechat_files
-    suffix = layout.account_id.rsplit("_", 1)[1] if "_" in layout.account_id else ""
-    patterns = [
-        os.path.join(docs, "..", "app_data", "**", "kvcomm", "key_*_*.statistic"),
-        os.path.join(docs, "..", "**", "key_*_*.statistic"),
-    ]
-    seen = []
-    for pat in patterns:
-        for f in glob.glob(pat, recursive=True):
-            m = re.search(r"key_(\d+)_", os.path.basename(f))
-            if not m:
-                continue
-            uin = int(m.group(1))
-            seen.append(uin)
-            if not suffix or hashlib.md5(str(uin).encode()).hexdigest()[:4] == suffix:
-                return uin
-    return seen[0] if seen else None
-
-
-def derive_image_key(layout) -> Tuple[Optional[str], Optional[int]]:
-    """Return ``(aes_key_hex16, xor_byte)`` derived from uin+wxid, or (None,None).
-
-    macOS V2 image key: ``md5(str(uin) + wxid)[:16]`` (ASCII), ``xor = uin & 0xFF``,
-    where wxid is the account folder name minus its ``_<4hex>`` suffix.
-    """
-    if not getattr(layout, "is_v4", False):
-        return None, None
-    uin = find_uin(layout)
-    if uin is None:
-        return None, None
-    wxid = layout.account_id.rsplit("_", 1)[0] if "_" in layout.account_id else layout.account_id
-    key = hashlib.md5(("%d%s" % (uin, wxid)).encode()).hexdigest()[:16]
-    return key, uin & 0xFF
-
-
-# --------------------------------------------------------------------------- #
 # wxgf (WeChat HEVC container) -> displayable JPEG
 # --------------------------------------------------------------------------- #
 def wxgf_to_jpeg(wxgf_bytes: bytes) -> Optional[bytes]:
@@ -264,76 +208,3 @@ def thumb_path(dat_path: str) -> Optional[str]:
     stem, ext = os.path.splitext(dat_path)
     t = stem + "_t" + ext
     return t if os.path.exists(t) else None
-
-
-def recover_xor_byte(layout, chat_username: str) -> Optional[int]:
-    """Recover the V2 XOR byte from any thumbnail's JPEG tail (last ^ 0xD9)."""
-    attach = _attach_dir(layout, chat_username)
-    for t in glob.glob(os.path.join(attach, "*", "Img", "*_t.dat")):
-        try:
-            with open(t, "rb") as fh:
-                data = fh.read()
-        except OSError:
-            continue
-        if data[:4] != V2_SIG[:4] or len(data) < 16:
-            continue
-        xor_size = struct.unpack_from("<I", data, 10)[0]
-        if not xor_size:
-            continue
-        last = data[-1]
-        xb = last ^ 0xD9
-        # validate: the byte before should decode to 0xFF (…FF D9 end marker)
-        if (data[-2] ^ xb) == 0xFF:
-            return xb
-    return None
-
-
-def find_sample_and_xor(layout) -> Tuple[Optional[bytes], Optional[int]]:
-    """Scan the WHOLE attach tree (any chat) for a V2 sample block + XOR byte.
-
-    Used at key-extraction time, before a conversation is chosen.
-    """
-    root = os.path.join(layout.media_root or "", "attach")
-    sample = None
-    xor = None
-    for d in glob.iglob(os.path.join(root, "*", "*", "Img", "*.dat")):
-        b = os.path.basename(d)
-        try:
-            with open(d, "rb") as fh:
-                head = fh.read(64)
-        except OSError:
-            continue
-        if head[:4] != V2_SIG[:4]:
-            continue
-        if sample is None and "_t." not in b and "_h." not in b and len(head) >= 31:
-            sample = head[15:31]
-        if xor is None and "_t." in b:
-            try:
-                with open(d, "rb") as fh:
-                    data = fh.read()
-            except OSError:
-                continue
-            if len(data) >= 2 and struct.unpack_from("<I", data, 10)[0]:
-                cand = data[-1] ^ 0xD9
-                if (data[-2] ^ cand) == 0xFF:
-                    xor = cand
-        if sample is not None and xor is not None:
-            break
-    return sample, xor
-
-
-def sample_v2_block(layout, chat_username: str) -> Optional[bytes]:
-    """Return the first 16-byte AES ciphertext block of some V2 .dat (for key
-    validation): bytes ``[15:31]`` of a full-size V2 file."""
-    attach = _attach_dir(layout, chat_username)
-    for d in glob.glob(os.path.join(attach, "*", "Img", "*.dat")):
-        if "_t." in d or "_h." in d:
-            continue
-        try:
-            with open(d, "rb") as fh:
-                head = fh.read(31)
-        except OSError:
-            continue
-        if head[:4] == V2_SIG[:4] and len(head) >= 31:
-            return head[15:31]
-    return None

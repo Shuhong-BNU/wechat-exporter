@@ -1,32 +1,6 @@
-# Security Policy
+# 本地数据边界
 
-## Supported versions
-
-Only the latest GitHub release and the current `main` branch receive security fixes.
-
-## Reporting a vulnerability
-
-Please use GitHub's private vulnerability reporting feature when it is enabled. If it is
-not available, contact the repository owner privately before opening a public issue.
-
-Never attach or paste real WeChat databases, `keys.json`, passphrases, decrypted files,
-contact identifiers, chat exports, or unredacted screenshots. A synthetic reproduction is
-preferred. Include the application version, macOS version, WeChat version, and the smallest
-redacted log needed to reproduce the issue.
-
-Repository screenshots and documentation examples must use fully synthetic demo data. Do
-not publish blurred or pixelated real screenshots: names, lengths, counts, ordering, and
-surrounding UI state can still disclose private information.
-
-## Security properties
-
-- The web UI binds only to `127.0.0.1`.
-- Original WeChat databases are opened read-only and immutable.
-- Plaintext copies and key material remain outside the repository.
-- The original `/Applications/WeChat.app` bundle is never modified by first-run setup.
-- Captured passphrase material is held in a mode-`0600` temporary file and removed after
-  per-database keys have been derived and verified.
-
-The tool does not protect exports from other local users or malware that can read the same
-macOS account. Users are responsible for FileVault, account access, backups, and deletion of
-sensitive exports when no longer needed.
+- 演示模式只展示虚构会话。常规模式需要用户已有的本机密钥缓存。工具只在本机回环地址提供界面，使用后请关闭窗口或点击“退出工具”。
+- 选择账号会处理该账号的联系人和消息数据库，群名与日期限定最终输出范围。数据库明文副本和转写缓存会留在本机。请在可信设备上使用，检查导出目录的云同步设置。
+- 请勿提交密钥、数据库、模型、日志、真实截图、联系人、语音或任何聊天原文。复现问题请用虚构数据。如需报告安全问题，请私下联系仓库维护者。
+- 仅处理本人有权访问和导出的数据。请阅读[上游免责声明](DISCLAIMER.md)。

@@ -1,7 +1,7 @@
 """Decrypt WeChat SQLCipher databases to plaintext copies.
 
 We never touch WeChat's data except to *read* it: the originals stay untouched
-and every decrypted copy is written under ``~/.wechat_exporter/decrypted/`` (see
+and every decrypted copy is written under ``~/.wechat_exporter/voice-edition/decrypted/`` (see
 :data:`constants.DECRYPTED_DIR`). Clean those up with :func:`cleanup_decrypted`.
 
 Decryption is delegated to a **real** SQLCipher build via the ``sqlcipher3``
@@ -119,7 +119,7 @@ def resolve_key(
         for candidate in (salt_hex, basename.lower()):
             if candidate and lowered.get(candidate):
                 return lowered[candidate].strip()
-        # Master-key wildcard: key_extractor emits {"*": key} for v3.x / v4.0
+        # Master-key wildcard: legacy caches may contain {"*": key} for v3.x / v4.0
         # (a single master key opens every DB).
         if keys.get("*"):
             return keys["*"].strip()
