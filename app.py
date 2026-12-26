@@ -552,6 +552,8 @@ def api_export():
     start = (data.get("start") or "").strip()
     end = (data.get("end") or "").strip()
     formats = [fmt.lower() for fmt in data.get("formats") or []]
+    audio_formats = [fmt for fmt in ("wav", "mp3") if fmt in formats]
+    formats = [fmt for fmt in formats if fmt not in audio_formats]
     excluded = set(int(x) for x in (data.get("excluded") or []) if str(x).strip())
     voice_flag = bool(data.get("voice"))
     density = (data.get("density") or "normal").strip()
@@ -559,7 +561,7 @@ def api_export():
 
     if not username:
         return _err("缺少 username。")
-    if not formats:
+    if not formats and not audio_formats:
         return _err("请至少选择一种导出格式。")
     if voice_flag and not VOICE_TRANSCRIPTION_AVAILABLE:
         return _err("当前应用包未安装语音转文字引擎。语音播放不受影响；源码版可安装 requirements-voice.txt 启用。")
@@ -578,6 +580,7 @@ def api_export():
 
     targets: List[str] = []
     errors: List[str] = []
+    audio_paths: List[str] = []
     media_obj = media_tmp = None
     try:
         with sess.lock():
@@ -590,13 +593,26 @@ def api_export():
                 return _err("筛选后没有可导出的消息。")
             bundle.start_date = start or None
             bundle.end_date = end or None
+            voice_count = sum(msg.needs_voice for msg in bundle.messages)
+            if audio_formats and not voice_count:
+                if not formats:
+                    return _err("筛选范围内没有语音消息。")
+                errors.append("筛选范围内没有语音消息。")
+
             # Resolve media for the requested formats (avatars/images/video/voice
             # into a fresh temp dir, setting msg.media_src / bundle.avatars).
             try:
-                if sess.layout.is_v4:
+                if not formats:
+                    media_tmp = tempfile.mkdtemp(prefix="wx_voice_out_")
+                    pipeline._resolve_voices(bundle, sess.media, media_tmp)
+                elif sess.layout.is_v4:
                     media_obj, media_tmp = pipeline._resolve_media(bundle, sess.layout, sess.keys)
             except Exception:
                 traceback.print_exc()
+            if audio_formats and voice_count:
+                audio_paths = _export_voice_files(bundle, audio_formats, out_dir, errors)
+                if not formats and not audio_paths:
+                    return _err("语音文件导出失败。" + errors[0])
             if voice_flag:
                 try:
                     _transcribe(bundle)
@@ -617,14 +633,16 @@ def api_export():
                     )
                 except Exception as e:
                     errors.append("%s 导出失败: %s" % (f, e))
-            if targets:
+            if targets or audio_paths:
                 from export import archive_manifest
                 rng = ""
                 if bundle.start_date or bundle.end_date:
                     rng = "_%s-%s" % (bundle.start_date or "", bundle.end_date or "今天")
                 base = "微信导出_%s%s" % (_safe_name(bundle.contact.display_name), rng)
+                if not formats:
+                    base += "_语音"
                 targets += archive_manifest.write_archive_manifest(
-                    bundle, targets, out_dir, base
+                    bundle, targets + audio_paths, out_dir, base
                 )
     except Exception as e:
         traceback.print_exc()
@@ -647,12 +665,72 @@ def api_export():
             "url": "/download/" + token,
         })
     return jsonify({"ok": True, "files": files, "errors": errors,
+                    "audio_count": len(audio_paths), "audio_only": not formats,
                     "out_dir": out_dir, "count": len(bundle.messages)})
 
 
 # --------------------------------------------------------------------------- #
 # Export plumbing
 # --------------------------------------------------------------------------- #
+def _export_voice_files(bundle: ExportBundle, formats: List[str], out_dir: str,
+                        errors: List[str]) -> List[str]:
+    folder = os.path.join(out_dir, "语音文件")
+    paths = []
+    try:
+        os.makedirs(folder, exist_ok=True)
+    except OSError as exc:
+        errors.append(f"无法创建语音文件目录。{exc}")
+        return paths
+
+    ffmpeg = shutil.which("ffmpeg", path="/opt/homebrew/bin:/usr/local/bin:/usr/bin")
+    if "mp3" in formats and not ffmpeg:
+        errors.append("未找到本机 FFmpeg，已跳过 MP3。")
+    for sequence, msg in enumerate(bundle.messages, 1):
+        if not msg.needs_voice:
+            continue
+        relative_paths = []
+        msg.extra["voice_files"] = relative_paths
+        if not msg.media_src or not msg.extra.get("voice_blob"):
+            errors.append(f"消息 #{sequence:06d} 缺少语音或解码失败。")
+            continue
+        sender = _safe_name(" ".join(bundle.sender_name(msg).split()))[:36]
+        stem = f"{msg.dt:%Y-%m-%d_%H-%M-%S}_{sender}_{sequence:06d}_{msg.local_id}"
+        for fmt in formats:
+            if fmt == "mp3" and not ffmpeg:
+                continue
+            try:
+                with tempfile.NamedTemporaryFile(dir=folder, prefix=".", suffix=".tmp") as output:
+                    if fmt == "wav":
+                        with open(msg.media_src, "rb") as wav:
+                            shutil.copyfileobj(wav, output)
+                    else:
+                        subprocess.run(
+                            [ffmpeg, "-nostdin", "-v", "error", "-i", msg.media_src,
+                             "-c:a", "libmp3lame", "-b:a", "96k", "-f", "mp3", "pipe:1"],
+                            stdout=output, stderr=subprocess.PIPE, check=True, timeout=60,
+                        )
+                    output.flush()
+                    if not os.fstat(output.fileno()).st_size:
+                        raise OSError("音频为空")
+                    # Publish only complete files, without overwriting earlier exports.
+                    suffix = ""
+                    index = 1
+                    while True:
+                        filename = f"{stem}{suffix}.{fmt}"
+                        path = os.path.join(folder, filename)
+                        try:
+                            os.link(output.name, path)
+                            break
+                        except FileExistsError:
+                            index += 1
+                            suffix = f"_{index}"
+                paths.append(path)
+                relative_paths.append(os.path.join("语音文件", filename))
+            except (OSError, subprocess.SubprocessError) as exc:
+                errors.append(f"消息 #{sequence:06d} 的 {fmt.upper()} 导出失败。{exc}")
+    return paths
+
+
 def _transcribe(bundle: ExportBundle) -> None:
     voice_msgs = [m for m in bundle.messages if m.needs_voice]
     if not any(msg.extra.get("voice_blob") for msg in voice_msgs):
@@ -893,6 +971,10 @@ PAGE = r"""<!DOCTYPE html>
         <label><input type="checkbox" class="fmt" value="pdf"> PDF(A4)</label>
         <label><input type="checkbox" class="fmt" value="png"> A4图片(PNG)</label>
       </div>
+      <div>
+        <label><input type="checkbox" class="fmt" value="wav"> 导出语音文件（WAV）</label>
+        <label><input type="checkbox" class="fmt" value="mp3"> 导出语音文件（MP3）</label>
+      </div>
       <div class="row" style="margin-top:6px">
         <label><input type="checkbox" id="voice"> 语音转文字(慢)</label>
         <label class="cap" style="flex:0 0 auto;margin-left:10px">密度</label>
@@ -1109,8 +1191,13 @@ $("exportBtn").onclick = async ()=>{
     });
     const f=$("files"); f.innerHTML="";
     const head=document.createElement("div");
-    head.textContent="已导出 "+j.count+" 条到 "+j.out_dir;
+    head.textContent=j.audio_only ? "导出目录 "+j.out_dir : "已导出 "+j.count+" 条到 "+j.out_dir;
     f.appendChild(head);
+    if(j.audio_count){
+      const audio=document.createElement("div");
+      audio.textContent=j.audio_count+" 个音频文件已保存到「语音文件」子目录";
+      f.appendChild(audio);
+    }
     j.files.forEach(file=>{ const a=document.createElement("a"); a.href=file.url; a.textContent="⬇ "+file.name; a.setAttribute("download",""); f.appendChild(a); });
     if(j.errors&&j.errors.length){ const e=document.createElement("div"); e.className="err"; e.textContent=j.errors.join("\n"); f.appendChild(e); }
     setStatus(j.errors.length ? "导出完成，请查看提示。" : "导出完成。", j.errors.length>0);
